@@ -1,0 +1,6 @@
+{
+  "name": "PolyGlot Alpha - AI Vision Translator",
+  "description": "An Applied Machine Learning web application featuring character pattern recognition with TensorFlow.js EMNIST, intelligent math expression solver, multi-language Tesseract OCR, and universal translation with pronunciation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
