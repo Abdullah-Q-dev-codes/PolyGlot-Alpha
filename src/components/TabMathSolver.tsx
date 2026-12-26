@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { DrawingCanvas } from './DrawingCanvas';
 import { segmentAndSolveMathCanvas } from '../ml/mathSegmentation';
 import { SUPPORTED_LANGUAGES } from '../services/translatorService';
+import { authFetch } from '../services/apiClient';
 import { MathSolution } from '../types';
 import * as math from 'mathjs';
 import {
@@ -283,7 +284,7 @@ export const TabMathSolver: React.FC<TabMathSolverProps> = ({ onSendToTranslator
       let serverError = '';
 
       try {
-        const res = await fetch('/api/vision/solve-math', {
+        const res = await authFetch('/api/vision/solve-math', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),

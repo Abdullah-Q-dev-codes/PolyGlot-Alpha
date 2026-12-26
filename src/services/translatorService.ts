@@ -1,4 +1,5 @@
 import { LanguageOption, TranslationResult } from '../types';
+import { authFetch } from './apiClient';
 
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   {
@@ -116,7 +117,7 @@ export async function translateText(
 
   // 1. Try Server-Side AI Advanced Neural Translator
   try {
-    const aiRes = await fetch('/api/translate-advanced', {
+    const aiRes = await authFetch('/api/translate-advanced', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -131,18 +132,30 @@ export async function translateText(
       const aiData = await aiRes.json();
       if (aiData.success && aiData.data && aiData.data.translatedText) {
         const d = aiData.data;
-        const romanization = d.romanization || generateRomanization(d.translatedText, toLangCode).pronunciation;
-        const romanizationType = d.romanizationType || generateRomanization(d.translatedText, toLangCode).type;
+        const fallbackRoman = generateRomanization(d.translatedText, toLangCode);
+        const pronunciation = d.pronunciation || d.romanization || fallbackRoman.pronunciation;
+        const pronunciationType =
+          d.pronunciationType || d.romanizationType || fallbackRoman.type;
+        const rawQuality =
+          typeof d.matchQuality === 'number'
+            ? d.matchQuality
+            : typeof d.confidence === 'number'
+            ? d.confidence
+            : 0.98;
+        const matchQuality = Math.min(
+          100,
+          Math.max(0, Math.round(rawQuality <= 1 ? rawQuality * 100 : rawQuality))
+        );
         return {
           originalText: trimmed,
           translatedText: d.translatedText,
           fromLang: fromLangCode,
           toLang: toLangCode,
-          pronunciation: romanization,
-          pronunciationType: romanizationType,
+          pronunciation,
+          pronunciationType,
           synonyms: d.synonyms,
-          contextualNotes: d.contextualNotes,
-          matchQuality: Math.round((d.confidence || 0.98) * 100),
+          contextualNotes: d.grammarNote || d.contextualNotes,
+          matchQuality,
           tone,
         };
       }
@@ -197,10 +210,35 @@ export async function translateText(
   };
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
 function decodeHTMLEntities(text: string): string {
-  const textArea = document.createElement('textarea');
-  textArea.innerHTML = text;
-  return textArea.value;
+  if (!text || !text.includes('&')) return text;
+  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const codePoint = parseInt(entity.slice(2), 16);
+      if (Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff) {
+        return String.fromCodePoint(codePoint);
+      }
+      return match;
+    }
+    if (entity.startsWith('#')) {
+      const codePoint = parseInt(entity.slice(1), 10);
+      if (Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff) {
+        return String.fromCodePoint(codePoint);
+      }
+      return match;
+    }
+    const named = NAMED_HTML_ENTITIES[entity.toLowerCase()];
+    return named !== undefined ? named : match;
+  });
 }
 
 /**

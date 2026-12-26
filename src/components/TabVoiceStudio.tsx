@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { SUPPORTED_LANGUAGES } from '../services/translatorService';
+import { authFetch } from '../services/apiClient';
 import {
   Mic,
   Square,
@@ -75,6 +76,19 @@ const QUICK_PHRASES = [
   { text: 'good morning', lang: 'ko', label: '"good morning" → Korean' },
   { text: 'where is the bus stand?', lang: 'fr', label: '"bus stand?" → French' },
 ];
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/ogg',
+  'audio/webm',
+]);
+
+function getSafeAudioMime(mime?: string): string {
+  const normalized = (mime || '').split(';')[0].trim().toLowerCase();
+  return ALLOWED_AUDIO_MIMES.has(normalized) ? normalized : 'audio/wav';
+}
 
 function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -260,7 +274,7 @@ export const TabVoiceStudio: React.FC<TabVoiceStudioProps> = ({
           ? SUPPORTED_LANGUAGES.find((l) => l.code === sourceLangHint)?.name || sourceLangHint
           : 'auto';
 
-      const res = await fetch('/api/voice/transcribe', {
+      const res = await authFetch('/api/voice/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -338,7 +352,7 @@ export const TabVoiceStudio: React.FC<TabVoiceStudioProps> = ({
     setIsPlaying(false);
 
     try {
-      const res = await fetch('/api/voice/text-to-speech', {
+      const res = await authFetch('/api/voice/text-to-speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -414,14 +428,15 @@ export const TabVoiceStudio: React.FC<TabVoiceStudioProps> = ({
 
   const downloadWavAudio = () => {
     if (!ttsResult?.audioBase64) return;
+    const safeMime = getSafeAudioMime(ttsResult.audioMimeType);
     const link = document.createElement('a');
-    link.href = `data:${ttsResult.audioMimeType || 'audio/wav'};base64,${ttsResult.audioBase64}`;
+    link.href = `data:${safeMime};base64,${ttsResult.audioBase64}`;
     link.download = `polyglot-${ttsResult.targetLang}-${Date.now()}.wav`;
     link.click();
   };
 
   const audioSrc = ttsResult?.audioBase64
-    ? `data:${ttsResult.audioMimeType || 'audio/wav'};base64,${ttsResult.audioBase64}`
+    ? `data:${getSafeAudioMime(ttsResult.audioMimeType)};base64,${ttsResult.audioBase64}`
     : '';
 
   return (

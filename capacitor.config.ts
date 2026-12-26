@@ -1,9 +1,14 @@
-import type { CapacitorConfig } from '@capacitor/cli';
+interface LocalCapacitorConfig {
+  appId: string;
+  appName: string;
+  webDir: string;
+  [key: string]: unknown;
+}
 
-const config: CapacitorConfig = {
+const config: LocalCapacitorConfig = {
   appId: 'com.abdullah.polyglot',
   appName: 'PolyGlot Alpha',
-  webDir: 'dist'
+  webDir: 'dist',
 };
 
 export default config;

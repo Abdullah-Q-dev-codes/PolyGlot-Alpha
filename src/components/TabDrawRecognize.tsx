@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { DrawingCanvas } from './DrawingCanvas';
 import { preprocessCanvas, createCompactCharacterDataUrl } from '../ml/preprocessing';
 import { predictEMNISTSync } from '../ml/emnistModel';
+import { authFetch } from '../services/apiClient';
 import { PredictionResult, PreprocessingInfo, CharacterCategory } from '../types';
 import {
   BarChart,
@@ -171,7 +172,7 @@ export const TabDrawRecognize: React.FC<TabDrawRecognizeProps> = ({
       const imageBase64 = createCompactCharacterDataUrl(canvas, 112);
 
       try {
-        const res = await fetch('/api/vision/recognize-character', {
+        const res = await authFetch('/api/vision/recognize-character', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,

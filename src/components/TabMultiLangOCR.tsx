@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import Tesseract from 'tesseract.js';
 import { SUPPORTED_LANGUAGES } from '../services/translatorService';
+import { authFetch } from '../services/apiClient';
 import { LanguageOption, MultimodalContentType, OCRResult } from '../types';
 import {
   extractVisualTelemetry,
@@ -209,7 +210,7 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
 
           const telemetrySummary = `${cvTelemetry.width}x${cvTelemetry.height}, edgeDensity=${cvTelemetry.edgeDensity}%, colorfulness=${cvTelemetry.colorfulness}%, darkRatio=${cvTelemetry.darkRatio}%, profile=${cvTelemetry.preliminaryProfile}`;
 
-          const res = await fetch('/api/vision/ocr-image', {
+          const res = await authFetch('/api/vision/ocr-image', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

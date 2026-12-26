@@ -1,4 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
@@ -7,10 +9,255 @@ import * as math from 'mathjs';
 
 dotenv.config();
 
+interface AuthenticatedRequest extends Request {
+  authUser?: {
+    uid: string;
+    email?: string;
+  };
+}
+
+function loadFirebaseProjectId(): string {
+  if (process.env.FIREBASE_PROJECT_ID?.trim()) {
+    return process.env.FIREBASE_PROJECT_ID.trim();
+  }
+  try {
+    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.projectId === 'string' && parsed.projectId.trim()) {
+      return parsed.projectId.trim();
+    }
+  } catch {
+    // Handled by fail-closed auth middleware
+  }
+  return '';
+}
+
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let certCache: { certs: Record<string, string>; expiresAt: number; fetchedAt: number } = {
+  certs: {},
+  expiresAt: 0,
+  fetchedAt: 0,
+};
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && Object.keys(certCache.certs).length > 0 && now < certCache.expiresAt) {
+    return certCache.certs;
+  }
+
+  const response = await withTimeout(8000, (signal) =>
+    fetch(FIREBASE_CERTS_URL, { signal })
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch Firebase signing certificates (${response.status})`);
+  }
+
+  const data = await response.json();
+  if (!data || typeof data !== 'object') {
+    throw new Error('Invalid Firebase certificate payload');
+  }
+
+  const cacheControl = response.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+
+  certCache = {
+    certs: data as Record<string, string>,
+    expiresAt: now + maxAgeMs,
+    fetchedAt: now,
+  };
+  return certCache.certs;
+}
+
+function decodeBase64Url(segment: string): Buffer {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  return Buffer.from(padded, 'base64');
+}
+
+async function verifyFirebaseIdToken(
+  token: string
+): Promise<{ uid: string; email?: string } | null> {
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase project ID is not configured on the server.');
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) return null;
+
+  let header: Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(decodeBase64Url(headerB64).toString('utf8'));
+    payload = JSON.parse(decodeBase64Url(payloadB64).toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem && Date.now() - certCache.fetchedAt > 60_000) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) return null;
+
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+  const signature = decodeBase64Url(signatureB64);
+  const signatureValid = crypto.verify('RSA-SHA256', signingInput, certPem, signature);
+  if (!signatureValid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIss = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  const aud = payload.aud;
+  const iss = payload.iss;
+  const sub = payload.sub;
+  const exp = payload.exp;
+  const iat = payload.iat;
+  const authTime = payload.auth_time;
+
+  if (aud !== FIREBASE_PROJECT_ID || iss !== expectedIss) return null;
+  if (typeof sub !== 'string' || sub.length === 0 || sub.length > 128) return null;
+  if (typeof exp !== 'number' || exp <= nowSec) return null;
+  if (typeof iat !== 'number' || iat > nowSec + 60) return null;
+  if (authTime !== undefined && (typeof authTime !== 'number' || authTime > nowSec + 60)) {
+    return null;
+  }
+
+  return {
+    uid: sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+  };
+}
+
+async function requireFirebaseAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (!FIREBASE_PROJECT_ID) {
+    res.status(503).json({
+      success: false,
+      error: 'Authentication verification is unavailable on the server.',
+    });
+    return;
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({
+      success: false,
+      error: 'Please sign in with Google to use this feature.',
+    });
+    return;
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 4096) {
+    res.status(401).json({
+      success: false,
+      error: 'Invalid sign-in token. Please sign in again.',
+    });
+    return;
+  }
+
+  try {
+    const user = await verifyFirebaseIdToken(token);
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        error: 'Session expired or invalid. Please sign in again.',
+      });
+      return;
+    }
+    req.authUser = user;
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', formatSafeError(err, 'Token verification failed'));
+    res.status(401).json({
+      success: false,
+      error: 'Unable to verify sign-in session. Please try again.',
+    });
+  }
+}
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 40;
+const userRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimitPerUser(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const uid = req.authUser?.uid;
+  if (!uid) {
+    res.status(401).json({ success: false, error: 'Authentication required.' });
+    return;
+  }
+
+  const now = Date.now();
+  if (userRateBuckets.size > 500) {
+    for (const [key, bucket] of userRateBuckets.entries()) {
+      if (now >= bucket.resetAt) {
+        userRateBuckets.delete(key);
+      }
+    }
+  }
+
+  const existing = userRateBuckets.get(uid);
+  if (!existing || now >= existing.resetAt) {
+    userRateBuckets.set(uid, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    next();
+    return;
+  }
+
+  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      success: false,
+      error: 'Too many requests. Please wait a moment and try again.',
+    });
+    return;
+  }
+
+  existing.count += 1;
+  next();
+}
+
+const ALLOWED_OUTPUT_AUDIO_MIMES = new Set([
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/ogg',
+  'audio/webm',
+]);
+
 const app = express();
 const PORT = 3000;
 
 app.disable('x-powered-by');
+
+// Security headers (uses same-origin-allow-popups and omits X-Frame-Options to preserve iframe preview & Google sign-in)
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self)');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  next();
+});
 
 // Body parser with 25MB limit for base64 canvas images and voice notes
 app.use(express.json({ limit: '25mb' }));
@@ -295,7 +542,11 @@ app.get('/api/health', (_req: Request, res: Response) => {
 /**
  * TAB 1 Vision Endpoint: Ultra-Fast Character Recognition
  */
-app.post('/api/vision/recognize-character', async (req: Request, res: Response) => {
+app.post(
+  '/api/vision/recognize-character',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const rawImage = req.body?.imageBase64 || req.body?.dataUrl || req.body?.image;
     const scriptHint = typeof req.body?.scriptHint === 'string' ? req.body.scriptHint.slice(0, 64) : 'auto';
@@ -397,7 +648,11 @@ If blank/dot only, return predictedClass="None", caseType="None", confidence=0, 
 /**
  * TAB 2 Vision & Text Endpoint: Step-by-Step Math Solver (Arithmetic through TN 10th & 12th State Board)
  */
-app.post('/api/vision/solve-math', async (req: Request, res: Response) => {
+app.post(
+  '/api/vision/solve-math',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const rawImage = req.body?.imageBase64;
     const problemText =
@@ -583,7 +838,11 @@ Strict teaching rules:
 /**
  * TAB 3 Vision Endpoint: Multimodal Vision OCR, Scene/Diagram Explainer & Code/Math Solver
  */
-app.post('/api/vision/ocr-image', async (req: Request, res: Response) => {
+app.post(
+  '/api/vision/ocr-image',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const rawImage = req.body?.imageBase64;
     const languageHint =
@@ -750,7 +1009,11 @@ Write "simplifiedExplanation", "keyTakeaways", and "solutionOrAnswer.steps" in $
 /**
  * TAB 4 Endpoint: Context-Aware Advanced Neural Translation (Interactions API)
  */
-app.post('/api/translate-advanced', async (req: Request, res: Response) => {
+app.post(
+  '/api/translate-advanced',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const text =
       typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, MAX_TEXT_CHARS) : '';
@@ -856,7 +1119,11 @@ Extract 2-4 key vocabulary words with meanings in English and a brief grammar/po
 /**
  * VOICE STUDIO Endpoint 1: Transcribe Voice Note / Audio to Readable & Copyable Text
  */
-app.post('/api/voice/transcribe', async (req: Request, res: Response) => {
+app.post(
+  '/api/voice/transcribe',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const rawAudio = req.body?.audioBase64;
     const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
@@ -1006,7 +1273,11 @@ app.post('/api/voice/transcribe', async (req: Request, res: Response) => {
 /**
  * VOICE STUDIO Endpoint 2: Text -> Translated Pronunciation Text + Natural AI Voice (WAV)
  */
-app.post('/api/voice/text-to-speech', async (req: Request, res: Response) => {
+app.post(
+  '/api/voice/text-to-speech',
+  requireFirebaseAuth,
+  rateLimitPerUser,
+  async (req: Request, res: Response) => {
   try {
     const cleanInput =
       typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, MAX_TEXT_CHARS) : '';
@@ -1130,7 +1401,13 @@ Provide:
       const audio = ttsInteraction.output_audio;
       if (audio?.data) {
         audioBase64 = audio.data;
-        audioMimeType = audio.mime_type || 'audio/wav';
+        const candidateMime = String(audio.mime_type || 'audio/wav')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        audioMimeType = ALLOWED_OUTPUT_AUDIO_MIMES.has(candidateMime)
+          ? candidateMime
+          : 'audio/wav';
       } else {
         ttsError = 'Audio generator returned no audio bytes.';
       }

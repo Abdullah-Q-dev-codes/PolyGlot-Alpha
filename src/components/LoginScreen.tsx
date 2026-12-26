@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
-import { signInWithPopup, type User } from 'firebase/auth';
-import { auth, googleProvider } from '../firebase';
+import React, { useState, useEffect } from 'react';
+import { signInWithRedirect } from 'firebase/auth';
+import {
+  auth,
+  formatAuthError,
+  googleProvider,
+  REDIRECT_PENDING_KEY,
+} from '../firebase';
 import {
   Sparkles,
   ScanText,
@@ -13,39 +18,43 @@ import {
 } from 'lucide-react';
 
 interface LoginScreenProps {
-  onLoginSuccess?: (user: User) => void;
+  initialError?: string;
+  onClearError?: () => void;
 }
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
+export const LoginScreen: React.FC<LoginScreenProps> = ({
+  initialError = '',
+  onClearError,
+}) => {
   const [isSigningIn, setIsSigningIn] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState(initialError);
+
+  useEffect(() => {
+    setErrorMsg(initialError);
+  }, [initialError]);
 
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setErrorMsg('');
-    try {
-      const result = await signInWithPopup(auth, googleProvider);
-      if (result?.user && onLoginSuccess) {
-        onLoginSuccess(result.user);
-      }
-    } catch (err: any) {
-      const code = err?.code ? String(err.code) : '';
-      const rawMessage = err?.message ? String(err.message) : String(err || 'Unknown sign-in error.');
-      const combined = code ? `${code}: ${rawMessage}` : rawMessage;
+    onClearError?.();
 
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setErrorMsg(`Sign-in canceled (${combined})`);
-      } else if (code === 'auth/popup-blocked') {
-        setErrorMsg(`Browser blocked the Google pop-up. Allow pop-ups and try again. (${combined})`);
-      } else if (code === 'auth/unauthorized-domain') {
-        setErrorMsg(
-          `This domain (${window.location.hostname}) is not authorized in Firebase Auth. Add it under Firebase Console → Authentication → Settings → Authorized domains. (${combined})`
-        );
-      } else {
-        setErrorMsg(combined);
+    try {
+      try {
+        sessionStorage.setItem(REDIRECT_PENDING_KEY, '1');
+      } catch {
+        // Storage may be restricted; continue with redirect
       }
-      console.error('Google Sign-In failed:', err);
-    } finally {
+      await signInWithRedirect(auth, googleProvider);
+      // Browser navigates away to Google sign-in page on success.
+    } catch (err: unknown) {
+      try {
+        sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+      } catch {
+        // Ignore storage cleanup failure
+      }
+      const formatted = formatAuthError(err);
+      console.error('Google Sign-In redirect failed:', formatted.code, err);
+      setErrorMsg(formatted.display);
       setIsSigningIn(false);
     }
   };
@@ -109,9 +118,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
 
         {/* Error banner */}
         {errorMsg && (
-          <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200 flex items-start gap-2">
+          <div
+            role="alert"
+            className="p-3 rounded-xl bg-rose-950/60 border border-rose-700/70 text-xs text-rose-100 flex items-start gap-2 break-words"
+          >
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{errorMsg}</span>
+            <span className="leading-relaxed">{errorMsg}</span>
           </div>
         )}
 

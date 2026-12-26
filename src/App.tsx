@@ -5,7 +5,12 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { auth } from './firebase';
+import {
+  auth,
+  formatAuthError,
+  getInitialRedirectResult,
+  REDIRECT_PENDING_KEY,
+} from './firebase';
 import {
   deleteAllHistoryEntries,
   deleteHistoryEntry,
@@ -31,6 +36,7 @@ import { Loader2, AlertCircle, X } from 'lucide-react';
 
 function PolyGlotApp() {
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState('');
   const [user, setUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfileDoc | null>(null);
 
@@ -49,9 +55,7 @@ function PolyGlotApp() {
   const [translatorInitialFromLang, setTranslatorInitialFromLang] = useState('en');
   const [translatorInitialToLang, setTranslatorInitialToLang] = useState<string | undefined>(undefined);
 
-  // Track active manual popup sign-in & deduplicate profile sync per UID
-  const manualSignInAtRef = useRef<number>(0);
-  const isLoggingOutRef = useRef<boolean>(false);
+  // Deduplicate profile sync per UID
   const syncedUidRef = useRef<string | null>(null);
 
   const extractReadableError = useCallback((err: unknown, fallback: string): string => {
@@ -88,46 +92,115 @@ function PolyGlotApp() {
     [extractReadableError]
   );
 
-  // Called immediately when signInWithPopup resolves so UI never bounces back to LoginScreen
-  const handleLoginSuccess = useCallback(
-    (signedInUser: User) => {
-      manualSignInAtRef.current = Date.now();
-      isLoggingOutRef.current = false;
-      setUser(signedInUser);
-      setAuthReady(true);
-      void syncProfileOnce(signedInUser);
-    },
-    [syncProfileOnce]
-  );
-
-  // Listen for Firebase Auth state changes
+  // Complete any pending redirect sign-in BEFORE rendering LoginScreen,
+  // and stay synchronized with Firebase Auth state changes.
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      if (!firebaseUser) {
-        // Ignore a stale initial null fired right after a fresh popup sign-in completes
-        const msSincePopupSignIn = Date.now() - manualSignInAtRef.current;
-        if (!isLoggingOutRef.current && manualSignInAtRef.current > 0 && msSincePopupSignIn < 5000) {
-          setAuthReady(true);
-          return;
+    let active = true;
+    let redirectDone = false;
+    let authStateSeen = false;
+    let initialCheckComplete = false;
+    let resolvedUser: User | null = null;
+    let redirectFailed = false;
+
+    const finalizeInitialLoad = () => {
+      if (!active || !redirectDone || !authStateSeen) return;
+
+      let hadPendingRedirect = false;
+      try {
+        hadPendingRedirect = sessionStorage.getItem(REDIRECT_PENDING_KEY) === '1';
+        if (hadPendingRedirect) {
+          sessionStorage.removeItem(REDIRECT_PENDING_KEY);
         }
-        manualSignInAtRef.current = 0;
-        isLoggingOutRef.current = false;
-        syncedUidRef.current = null;
-        setUser(null);
-        setUserProfile(null);
-        setHistoryItems([]);
-        setHistoryError('');
-        setHistoryLoading(false);
-        setAuthReady(true);
-        return;
+      } catch {
+        // Ignore storage errors
       }
 
-      setUser(firebaseUser);
-      setAuthReady(true);
-      void syncProfileOnce(firebaseUser);
-    });
+      if (!resolvedUser && hadPendingRedirect && !redirectFailed) {
+        const msg =
+          `[auth/redirect-no-session] Returned from Google sign-in without an active session on "${window.location.hostname}". ` +
+          `Confirm this domain is listed in Firebase Console → Authentication → Settings → Authorized domains, ` +
+          `and ensure cookies/site storage are allowed in Chrome.`;
+        console.error('Firebase Auth redirect returned no user session:', msg);
+        setAuthError(msg);
+      }
 
-    return () => unsubscribe();
+      initialCheckComplete = true;
+      setAuthReady(true);
+    };
+
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      (firebaseUser) => {
+        if (!active) return;
+        authStateSeen = true;
+        if (firebaseUser) {
+          resolvedUser = firebaseUser;
+          setUser(firebaseUser);
+          setAuthError('');
+          try {
+            sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+          void syncProfileOnce(firebaseUser);
+        } else if (!resolvedUser || initialCheckComplete) {
+          resolvedUser = null;
+          syncedUidRef.current = null;
+          setUser(null);
+          setUserProfile(null);
+          setHistoryItems([]);
+          setHistoryError('');
+          setHistoryLoading(false);
+        }
+        finalizeInitialLoad();
+      },
+      (err) => {
+        if (!active) return;
+        authStateSeen = true;
+        const formatted = formatAuthError(err);
+        console.error('onAuthStateChanged error:', formatted.code, err);
+        setAuthError(formatted.display);
+        finalizeInitialLoad();
+      }
+    );
+
+    void (async () => {
+      try {
+        const result = await getInitialRedirectResult();
+        if (!active) return;
+        if (result?.user) {
+          console.info('Firebase Auth redirect sign-in succeeded:', result.user.uid);
+          resolvedUser = result.user;
+          setUser(result.user);
+          setAuthError('');
+          try {
+            sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+          void syncProfileOnce(result.user);
+        }
+      } catch (err: unknown) {
+        if (!active) return;
+        redirectFailed = true;
+        const formatted = formatAuthError(err);
+        console.error('getRedirectResult error:', formatted.code, err);
+        setAuthError(formatted.display);
+        try {
+          sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+      } finally {
+        redirectDone = true;
+        finalizeInitialLoad();
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [syncProfileOnce]);
 
   // Subscribe to the signed-in user's Firestore translation history
@@ -184,19 +257,17 @@ function PolyGlotApp() {
   );
 
   const handleLogout = async () => {
-    isLoggingOutRef.current = true;
-    manualSignInAtRef.current = 0;
     syncedUidRef.current = null;
     try {
       await signOut(auth);
       setUser(null);
       setUserProfile(null);
+      setAuthError('');
       setActiveTab('tab1');
       setTranslatorInitialText('');
       setTranslatorInitialToLang(undefined);
       setSaveNotice('');
     } catch (err) {
-      isLoggingOutRef.current = false;
       console.error('Logout error:', err);
       setSaveNotice(extractReadableError(err, 'Unable to sign out right now.'));
     }
@@ -288,7 +359,12 @@ function PolyGlotApp() {
 
   // Require Google Login before accessing the app
   if (!user) {
-    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+    return (
+      <LoginScreen
+        initialError={authError}
+        onClearError={() => setAuthError('')}
+      />
+    );
   }
 
   const currentStreak = userProfile?.streak ?? 0;
