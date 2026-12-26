@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { signInWithRedirect } from 'firebase/auth';
+import { signInWithPopup, type User } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase';
 import {
   Sparkles,
@@ -12,7 +12,11 @@ import {
   AlertCircle,
 } from 'lucide-react';
 
-export const LoginScreen: React.FC = () => {
+interface LoginScreenProps {
+  onLoginSuccess?: (user: User) => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -20,16 +24,27 @@ export const LoginScreen: React.FC = () => {
     setIsSigningIn(true);
     setErrorMsg('');
     try {
-      await signInWithRedirect(auth, googleProvider);
-    } catch (err: any) {
-      const code = err?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setErrorMsg('Sign-in was canceled. Tap the button again to continue.');
-      } else if (code === 'auth/popup-blocked') {
-        setErrorMsg('Pop-up was blocked by your browser. Please allow pop-ups and try again.');
-      } else {
-        setErrorMsg(err?.message || 'Unable to sign in with Google right now. Please try again.');
+      const result = await signInWithPopup(auth, googleProvider);
+      if (result?.user && onLoginSuccess) {
+        onLoginSuccess(result.user);
       }
+    } catch (err: any) {
+      const code = err?.code ? String(err.code) : '';
+      const rawMessage = err?.message ? String(err.message) : String(err || 'Unknown sign-in error.');
+      const combined = code ? `${code}: ${rawMessage}` : rawMessage;
+
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setErrorMsg(`Sign-in canceled (${combined})`);
+      } else if (code === 'auth/popup-blocked') {
+        setErrorMsg(`Browser blocked the Google pop-up. Allow pop-ups and try again. (${combined})`);
+      } else if (code === 'auth/unauthorized-domain') {
+        setErrorMsg(
+          `This domain (${window.location.hostname}) is not authorized in Firebase Auth. Add it under Firebase Console → Authentication → Settings → Authorized domains. (${combined})`
+        );
+      } else {
+        setErrorMsg(combined);
+      }
+      console.error('Google Sign-In failed:', err);
     } finally {
       setIsSigningIn(false);
     }

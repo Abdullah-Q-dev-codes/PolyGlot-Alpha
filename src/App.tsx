@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { auth } from './firebase';
 import {
@@ -49,11 +49,71 @@ function PolyGlotApp() {
   const [translatorInitialFromLang, setTranslatorInitialFromLang] = useState('en');
   const [translatorInitialToLang, setTranslatorInitialToLang] = useState<string | undefined>(undefined);
 
+  // Track active manual popup sign-in & deduplicate profile sync per UID
+  const manualSignInAtRef = useRef<number>(0);
+  const isLoggingOutRef = useRef<boolean>(false);
+  const syncedUidRef = useRef<string | null>(null);
+
+  const extractReadableError = useCallback((err: unknown, fallback: string): string => {
+    const raw = err instanceof Error ? err.message : String(err || fallback);
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.error === 'string') {
+        const op = parsed.operationType ? `${parsed.operationType} ` : '';
+        const target = parsed.path ? `(${parsed.path})` : '';
+        return `Firestore ${op}error ${target}: ${parsed.error}`.replace(/\s+/g, ' ').trim();
+      }
+    } catch {
+      // Not JSON-wrapped
+    }
+    return raw || fallback;
+  }, []);
+
+  // Safely sync Firestore user profile & daily streak WITHOUT ever signing out on failure
+  const syncProfileOnce = useCallback(
+    async (firebaseUser: User) => {
+      if (syncedUidRef.current === firebaseUser.uid) return;
+      syncedUidRef.current = firebaseUser.uid;
+      try {
+        const profile = await syncUserProfileAndStreak(firebaseUser);
+        setUserProfile(profile);
+        setSaveNotice('');
+      } catch (err: unknown) {
+        syncedUidRef.current = null; // allow retry on next session action
+        const readable = extractReadableError(err, 'Unable to sync your profile and streak.');
+        console.error('Failed to sync user profile & streak:', err);
+        setSaveNotice(readable);
+      }
+    },
+    [extractReadableError]
+  );
+
+  // Called immediately when signInWithPopup resolves so UI never bounces back to LoginScreen
+  const handleLoginSuccess = useCallback(
+    (signedInUser: User) => {
+      manualSignInAtRef.current = Date.now();
+      isLoggingOutRef.current = false;
+      setUser(signedInUser);
+      setAuthReady(true);
+      void syncProfileOnce(signedInUser);
+    },
+    [syncProfileOnce]
+  );
+
   // Listen for Firebase Auth state changes
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!firebaseUser) {
+        // Ignore a stale initial null fired right after a fresh popup sign-in completes
+        const msSincePopupSignIn = Date.now() - manualSignInAtRef.current;
+        if (!isLoggingOutRef.current && manualSignInAtRef.current > 0 && msSincePopupSignIn < 5000) {
+          setAuthReady(true);
+          return;
+        }
+        manualSignInAtRef.current = 0;
+        isLoggingOutRef.current = false;
+        syncedUidRef.current = null;
+        setUser(null);
         setUserProfile(null);
         setHistoryItems([]);
         setHistoryError('');
@@ -62,18 +122,13 @@ function PolyGlotApp() {
         return;
       }
 
+      setUser(firebaseUser);
       setAuthReady(true);
-      try {
-        const profile = await syncUserProfileAndStreak(firebaseUser);
-        setUserProfile(profile);
-      } catch (err: any) {
-        console.error('Failed to sync user profile & streak:', err);
-        setSaveNotice('Unable to sync your profile and streak right now.');
-      }
+      void syncProfileOnce(firebaseUser);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [syncProfileOnce]);
 
   // Subscribe to the signed-in user's Firestore translation history
   useEffect(() => {
@@ -88,13 +143,13 @@ function PolyGlotApp() {
         setHistoryLoading(false);
       },
       (err) => {
-        setHistoryError(err.message || 'Unable to load translation history.');
+        setHistoryError(extractReadableError(err, 'Unable to load translation history.'));
         setHistoryLoading(false);
       }
     );
 
     return () => unsubscribe();
-  }, [user]);
+  }, [user, extractReadableError]);
 
   // Helper to persist camera / text / drawing translations to Firestore
   const handleSaveHistory = useCallback(
@@ -120,23 +175,30 @@ function PolyGlotApp() {
           );
           setSaveNotice('');
         }
-      } catch (err) {
+      } catch (err: unknown) {
         console.error('Failed to save translation history:', err);
-        setSaveNotice('Translation could not be saved to cloud history.');
+        setSaveNotice(extractReadableError(err, 'Translation could not be saved to cloud history.'));
       }
     },
-    [user]
+    [user, extractReadableError]
   );
 
   const handleLogout = async () => {
+    isLoggingOutRef.current = true;
+    manualSignInAtRef.current = 0;
+    syncedUidRef.current = null;
     try {
       await signOut(auth);
+      setUser(null);
+      setUserProfile(null);
       setActiveTab('tab1');
       setTranslatorInitialText('');
       setTranslatorInitialToLang(undefined);
       setSaveNotice('');
     } catch (err) {
+      isLoggingOutRef.current = false;
       console.error('Logout error:', err);
+      setSaveNotice(extractReadableError(err, 'Unable to sign out right now.'));
     }
   };
 
@@ -226,7 +288,7 @@ function PolyGlotApp() {
 
   // Require Google Login before accessing the app
   if (!user) {
-    return <LoginScreen />;
+    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
   }
 
   const currentStreak = userProfile?.streak ?? 0;
