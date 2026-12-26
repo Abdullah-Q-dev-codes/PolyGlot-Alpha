@@ -12,11 +12,7 @@
   ],
   "rewrites": [
     {
-      "source": "/__/auth/:path*",
-      "destination": "https://airy-chalice-cskhn.firebaseapp.com/__/auth/:path*"
-    },
-    {
-      "source": "/((?!api/|__/).*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

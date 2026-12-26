@@ -4,13 +4,11 @@ import {
   browserPopupRedirectResolver,
   browserSessionPersistence,
   getAuth,
-  getRedirectResult,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
   inMemoryPersistence,
   type Auth,
-  type UserCredential,
 } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -36,20 +34,6 @@ try {
 export const auth = authInstance;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
-
-export const REDIRECT_PENDING_KEY = 'polyglot_auth_redirect_pending';
-
-let initialRedirectPromise: Promise<UserCredential | null> | null = null;
-
-/**
- * Ensures getRedirectResult runs strictly once per page load (safe under React StrictMode).
- */
-export function getInitialRedirectResult(): Promise<UserCredential | null> {
-  if (!initialRedirectPromise) {
-    initialRedirectPromise = getRedirectResult(auth, browserPopupRedirectResolver);
-  }
-  return initialRedirectPromise;
-}
 
 export interface FormattedAuthError {
   code: string;

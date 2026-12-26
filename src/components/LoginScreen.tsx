@@ -1,10 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { signInWithRedirect } from 'firebase/auth';
+import { signInWithPopup, type User } from 'firebase/auth';
 import {
   auth,
   formatAuthError,
   googleProvider,
-  REDIRECT_PENDING_KEY,
 } from '../firebase';
 import {
   Sparkles,
@@ -18,11 +17,13 @@ import {
 } from 'lucide-react';
 
 interface LoginScreenProps {
+  onLoginSuccess?: (user: User) => void;
   initialError?: string;
   onClearError?: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
+  onLoginSuccess,
   initialError = '',
   onClearError,
 }) => {
@@ -39,22 +40,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     onClearError?.();
 
     try {
-      try {
-        sessionStorage.setItem(REDIRECT_PENDING_KEY, '1');
-      } catch {
-        // Storage may be restricted; continue with redirect
+      const result = await signInWithPopup(auth, googleProvider);
+      if (result?.user) {
+        onLoginSuccess?.(result.user);
       }
-      await signInWithRedirect(auth, googleProvider);
-      // Browser navigates away to Google sign-in page on success.
     } catch (err: unknown) {
-      try {
-        sessionStorage.removeItem(REDIRECT_PENDING_KEY);
-      } catch {
-        // Ignore storage cleanup failure
-      }
       const formatted = formatAuthError(err);
-      console.error('Google Sign-In redirect failed:', formatted.code, err);
+      console.error('Google Sign-In popup failed:', formatted.code, err);
       setErrorMsg(formatted.display);
+    } finally {
       setIsSigningIn(false);
     }
   };
