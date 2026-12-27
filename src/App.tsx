@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, sendEmailVerification, signOut, type User } from 'firebase/auth';
 import { auth, formatAuthError } from './firebase';
 import {
   deleteAllHistoryEntries,
@@ -50,10 +50,9 @@ function PolyGlotApp() {
   const [translatorInitialFromLang, setTranslatorInitialFromLang] = useState('en');
   const [translatorInitialToLang, setTranslatorInitialToLang] = useState<string | undefined>(undefined);
 
-  // Track fresh popup sign-in & deduplicate profile sync per UID
-  const manualSignInAtRef = useRef<number>(0);
-  const isLoggingOutRef = useRef<boolean>(false);
+  // Deduplicate profile sync per UID
   const syncedUidRef = useRef<string | null>(null);
+  const [verifyingEmail, setVerifyingEmail] = useState(false);
 
   const extractReadableError = useCallback((err: unknown, fallback: string): string => {
     const raw = err instanceof Error ? err.message : String(err || fallback);
@@ -89,32 +88,13 @@ function PolyGlotApp() {
     [extractReadableError]
   );
 
-  // Forward popup sign-in result immediately so UI never bounces back to LoginScreen
-  const handleLoginSuccess = useCallback(
-    (signedInUser: User) => {
-      manualSignInAtRef.current = Date.now();
-      isLoggingOutRef.current = false;
-      setAuthError('');
-      setUser(signedInUser);
-      setAuthReady(true);
-      void syncProfileOnce(signedInUser);
-    },
-    [syncProfileOnce]
-  );
-
-  // Stay synchronized with Firebase Auth state changes and surface auth errors
+  // Single source of truth: onAuthStateChanged controls both `user` and `authReady`.
+  // Never render LoginScreen while auth state is still loading.
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(
       auth,
       (firebaseUser) => {
         if (!firebaseUser) {
-          const msSincePopupSignIn = Date.now() - manualSignInAtRef.current;
-          if (!isLoggingOutRef.current && manualSignInAtRef.current > 0 && msSincePopupSignIn < 5000) {
-            setAuthReady(true);
-            return;
-          }
-          manualSignInAtRef.current = 0;
-          isLoggingOutRef.current = false;
           syncedUidRef.current = null;
           setUser(null);
           setUserProfile(null);
@@ -128,7 +108,10 @@ function PolyGlotApp() {
         setUser(firebaseUser);
         setAuthError('');
         setAuthReady(true);
-        void syncProfileOnce(firebaseUser);
+
+        if (firebaseUser.emailVerified) {
+          void syncProfileOnce(firebaseUser);
+        }
       },
       (err) => {
         const formatted = formatAuthError(err);
@@ -140,6 +123,44 @@ function PolyGlotApp() {
 
     return () => unsubscribe();
   }, [syncProfileOnce]);
+
+  const handleResendVerification = async () => {
+    if (!user) return;
+    setVerifyingEmail(true);
+    try {
+      await sendEmailVerification(user);
+      setSaveNotice('Verification email sent. Check your inbox and spam folder, then tap Refresh Status.');
+    } catch (err) {
+      const formatted = formatAuthError(err);
+      console.error('Resend verification error:', formatted.code, err);
+      setSaveNotice(formatted.display);
+    } finally {
+      setVerifyingEmail(false);
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    if (!user) return;
+    setVerifyingEmail(true);
+    try {
+      await user.reload();
+      await user.getIdToken(true);
+      const refreshed = auth.currentUser;
+      if (refreshed?.emailVerified) {
+        setUser(refreshed);
+        setSaveNotice('');
+        void syncProfileOnce(refreshed);
+      } else {
+        setSaveNotice('Email is not verified yet. Open the verification link in your inbox, then try again.');
+      }
+    } catch (err) {
+      const formatted = formatAuthError(err);
+      console.error('Refresh verification error:', formatted.code, err);
+      setSaveNotice(formatted.display);
+    } finally {
+      setVerifyingEmail(false);
+    }
+  };
 
   // Subscribe to the signed-in user's Firestore translation history
   useEffect(() => {
@@ -172,7 +193,7 @@ function PolyGlotApp() {
       sourceType: HistorySourceType;
       pronunciation?: string;
     }) => {
-      if (!user) return;
+      if (!user || !user.emailVerified) return;
       try {
         const savedId = await saveTranslationToHistory({
           userId: user.uid,
@@ -195,8 +216,6 @@ function PolyGlotApp() {
   );
 
   const handleLogout = async () => {
-    isLoggingOutRef.current = true;
-    manualSignInAtRef.current = 0;
     syncedUidRef.current = null;
     try {
       await signOut(auth);
@@ -208,7 +227,6 @@ function PolyGlotApp() {
       setTranslatorInitialToLang(undefined);
       setSaveNotice('');
     } catch (err) {
-      isLoggingOutRef.current = false;
       console.error('Logout error:', err);
       setSaveNotice(extractReadableError(err, 'Unable to sign out right now.'));
     }
@@ -298,11 +316,10 @@ function PolyGlotApp() {
     );
   }
 
-  // Require Google Login before accessing the app
+  // Require authentication before accessing the app (only after initial auth check finishes)
   if (!user) {
     return (
       <LoginScreen
-        onLoginSuccess={handleLoginSuccess}
         initialError={authError}
         onClearError={() => setAuthError('')}
       />
@@ -337,6 +354,35 @@ function PolyGlotApp() {
 
       {/* Main Container */}
       <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-8">
+        {!user.emailVerified && (
+          <div className="max-w-6xl mx-auto mb-4 p-3 rounded-xl bg-cyan-950/50 border border-cyan-500/40 text-cyan-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-cyan-400" />
+              <span>
+                Please verify your email ({user.email}) to enable cloud history and daily streak sync.
+              </span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResendVerification}
+                disabled={verifyingEmail}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 border border-cyan-500/40 text-cyan-200 hover:text-white cursor-pointer disabled:opacity-60"
+              >
+                Resend Email
+              </button>
+              <button
+                type="button"
+                onClick={handleRefreshVerification}
+                disabled={verifyingEmail}
+                className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 cursor-pointer disabled:opacity-60"
+              >
+                Refresh Status
+              </button>
+            </div>
+          </div>
+        )}
+
         {saveNotice && (
           <div className="max-w-6xl mx-auto mb-4 p-3 rounded-xl bg-amber-950/50 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-2">
             <span className="flex items-center gap-2">

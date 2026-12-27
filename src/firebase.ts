@@ -56,10 +56,26 @@ export function formatAuthError(err: unknown): FormattedAuthError {
   if (code === 'auth/unauthorized-domain') {
     hint = `Domain "${hostname}" is not authorized. Add it in Firebase Console → Authentication → Settings → Authorized domains.`;
   } else if (code === 'auth/operation-not-allowed') {
-    hint = 'Google sign-in provider is disabled in Firebase Console → Authentication → Sign-in method.';
+    hint = 'This sign-in method is disabled in Firebase Console → Authentication → Sign-in method.';
+  } else if (code === 'auth/email-already-in-use') {
+    hint = 'An account already exists with this email. Switch to Sign In instead.';
+  } else if (code === 'auth/invalid-email') {
+    hint = 'Please enter a valid email address.';
+  } else if (code === 'auth/weak-password') {
+    hint = 'Password must be at least 6 characters long.';
+  } else if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    hint = 'Incorrect email or password. Double-check your details or create an account.';
+  } else if (code === 'auth/too-many-requests') {
+    hint = 'Too many attempts. Please wait a moment and try again.';
+  } else if (code === 'auth/user-disabled') {
+    hint = 'This account has been disabled.';
   } else if (code === 'auth/missing-initial-state') {
     hint =
-      'Browser storage was cleared or partitioned during the Google redirect. Enable cookies/storage for this site or try opening directly in Chrome (not an in-app browser).';
+      'Browser storage was cleared or partitioned during sign-in. Enable cookies/storage for this site and try again.';
   } else if (code === 'auth/web-storage-unsupported') {
     hint = 'Web storage or cookies are blocked in this browser. Enable site storage and try again.';
   } else if (code === 'auth/redirect-cancelled-by-user') {

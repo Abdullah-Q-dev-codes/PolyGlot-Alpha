@@ -34,6 +34,9 @@ import {
   CheckCircle2,
   Eye,
   ClipboardPaste,
+  Camera,
+  SwitchCamera,
+  X,
 } from 'lucide-react';
 
 interface TabMultiLangOCRProps {
@@ -173,8 +176,14 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
   const [engineUsed, setEngineUsed] = useState<string>('');
   const [ocrDetails, setOcrDetails] = useState<OCRResult | null>(null);
   const [engineMode, setEngineMode] = useState<'hybrid' | 'vision' | 'tesseract'>('hybrid');
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isCameraStarting, setIsCameraStarting] = useState(false);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
 
   const activeLanguageOption: LanguageOption =
     SUPPORTED_LANGUAGES.find((l) => l.code === sourceLangCode) || SUPPORTED_LANGUAGES[0];
@@ -338,6 +347,116 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
     [runMultimodalAnalysis]
   );
 
+  // Stop live camera stream cleanly
+  const stopCamera = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraOpen(false);
+    setIsCameraStarting(false);
+  }, []);
+
+  // Cleanup active camera tracks on unmount
+  useEffect(() => {
+    return () => {
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+        cameraStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  // Bind live MediaStream to <video> element once viewfinder opens
+  useEffect(() => {
+    if (isCameraOpen && videoRef.current && cameraStreamRef.current) {
+      videoRef.current.srcObject = cameraStreamRef.current;
+      videoRef.current.play().catch(() => {
+        // Ignore autoplay rejection; user tapped Camera button
+      });
+    }
+  }, [isCameraOpen]);
+
+  const startCamera = useCallback(
+    async (requestedFacing: 'environment' | 'user' = facingMode) => {
+      setErrorMsg('');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        cameraInputRef.current?.click();
+        return;
+      }
+
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+        cameraStreamRef.current = null;
+      }
+
+      setIsCameraStarting(true);
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: requestedFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+        cameraStreamRef.current = stream;
+        setFacingMode(requestedFacing);
+        setIsCameraOpen(true);
+      } catch (err: any) {
+        const name = err?.name || '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setErrorMsg(
+            'Camera permission was denied. Allow camera access in your browser/app settings, or upload a photo instead.'
+          );
+        } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          cameraInputRef.current?.click();
+        } else {
+          setErrorMsg(
+            err?.message || 'Unable to start live camera. You can still upload or snap a photo.'
+          );
+          cameraInputRef.current?.click();
+        }
+      } finally {
+        setIsCameraStarting(false);
+      }
+    },
+    [facingMode]
+  );
+
+  const flipCamera = useCallback(() => {
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    void startCamera(nextFacing);
+  }, [facingMode, startCamera]);
+
+  const capturePhoto = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setErrorMsg('Camera is still warming up. Please wait a moment and tap Capture again.');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    if (facingMode === 'user') {
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    stopCamera();
+    setImagePreview(dataUrl);
+    void runMultimodalAnalysis(dataUrl);
+  }, [facingMode, stopCamera, runMultimodalAnalysis]);
+
   // Support Ctrl+V / Cmd+V screenshot pasting anywhere while Tab 3 is mounted
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
@@ -348,6 +467,7 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
           const file = item.getAsFile();
           if (file) {
             e.preventDefault();
+            stopCamera();
             handleFile(file);
             break;
           }
@@ -356,7 +476,7 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [handleFile]);
+  }, [handleFile, stopCamera]);
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -480,6 +600,7 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        stopCamera();
                         setImagePreview(null);
                         setExtractedText('');
                         setOcrDetails(null);
@@ -503,56 +624,168 @@ export const TabMultiLangOCR: React.FC<TabMultiLangOCRProps> = ({
               accept="image/*"
               onChange={(e) => {
                 if (e.target.files && e.target.files[0]) {
+                  stopCamera();
                   handleFile(e.target.files[0]);
+                  e.target.value = '';
                 }
               }}
               className="hidden"
             />
 
-            <div
-              id="ocr-drop-zone"
-              onDrop={handleDrop}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
+            <input
+              ref={cameraInputRef}
+              id="ocr-camera-input"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={(e) => {
+                if (e.target.files && e.target.files[0]) {
+                  stopCamera();
+                  handleFile(e.target.files[0]);
+                  e.target.value = '';
+                }
               }}
-              onDragLeave={() => setIsDragging(false)}
-              onClick={() => fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-2xl p-6 flex flex-col items-center justify-center text-center cursor-pointer transition-all ${
-                isDragging
-                  ? 'border-cyan-400 bg-cyan-950/30 scale-[1.01]'
-                  : 'border-slate-700/80 hover:border-cyan-500/50 hover:bg-slate-800/40 bg-slate-950/40'
-              }`}
-            >
-              {imagePreview ? (
-                <div className="space-y-3 w-full">
-                  <div className="relative max-h-60 w-full rounded-xl overflow-hidden border border-slate-700 bg-black flex items-center justify-center">
-                    <img
-                      src={imagePreview}
-                      alt="Uploaded multimodal analysis target"
-                      className="max-h-60 max-w-full object-contain"
-                    />
-                  </div>
-                  <p className="text-xs text-cyan-400 font-mono">
-                    Click, drop, or paste (Ctrl+V) to replace image
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3 py-3">
-                  <div className="w-14 h-14 rounded-2xl bg-cyan-950/60 border border-cyan-800/50 flex items-center justify-center mx-auto text-cyan-400">
-                    <UploadCloud className="w-7 h-7" />
-                  </div>
-                  <div>
-                    <span className="text-sm font-semibold text-slate-200 block">
-                      Drop any image, screenshot, diagram, or photo
-                    </span>
-                    <span className="text-xs text-slate-400 mt-1 block">
-                      Documents, nature scenes, flowcharts, code, or math questions
-                    </span>
-                  </div>
-                </div>
-              )}
+              className="hidden"
+            />
+
+            {/* Side-by-side Upload & Live Camera Controls */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                id="ocr-upload-btn"
+                type="button"
+                disabled={isProcessing}
+                onClick={() => {
+                  stopCamera();
+                  fileInputRef.current?.click();
+                }}
+                className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 hover:border-cyan-500/50 text-xs font-semibold text-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <UploadCloud className="w-4 h-4 text-cyan-400 shrink-0" />
+                <span>Upload Image</span>
+              </button>
+
+              <button
+                id="ocr-camera-btn"
+                type="button"
+                disabled={isProcessing || isCameraStarting}
+                onClick={() => {
+                  if (isCameraOpen) {
+                    stopCamera();
+                  } else {
+                    void startCamera(facingMode);
+                  }
+                }}
+                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  isCameraOpen
+                    ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200'
+                    : 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/45 text-cyan-200'
+                }`}
+              >
+                {isCameraStarting ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : isCameraOpen ? (
+                  <X className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Camera className="w-4 h-4 text-cyan-300 shrink-0" />
+                )}
+                <span>{isCameraOpen ? 'Close Camera' : 'Take Photo'}</span>
+              </button>
             </div>
+
+            {isCameraOpen ? (
+              <div className="rounded-2xl overflow-hidden border border-cyan-500/50 bg-black space-y-0">
+                <div className="relative w-full aspect-[4/3] bg-black flex items-center justify-center overflow-hidden">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-full object-cover ${
+                      facingMode === 'user' ? 'scale-x-[-1]' : ''
+                    }`}
+                  />
+                  <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-950/75 border border-cyan-400/40 text-[10px] font-mono text-cyan-200 flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                    <span>Live Camera</span>
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950/95 border-t border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={flipCamera}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+                    title="Switch front/back camera"
+                  >
+                    <SwitchCamera className="w-4 h-4 text-cyan-400" />
+                    <span className="hidden sm:inline">Flip</span>
+                  </button>
+
+                  <button
+                    id="ocr-capture-btn"
+                    type="button"
+                    onClick={capturePhoto}
+                    className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 hover:from-cyan-400 hover:to-indigo-400 text-slate-950 text-xs font-bold shadow-lg shadow-cyan-950/40 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Capture &amp; Explain</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-500/40 text-xs font-medium text-slate-300 hover:text-rose-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div
+                id="ocr-drop-zone"
+                onDrop={handleDrop}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onClick={() => fileInputRef.current?.click()}
+                className={`border-2 border-dashed rounded-2xl p-6 flex flex-col items-center justify-center text-center cursor-pointer transition-all ${
+                  isDragging
+                    ? 'border-cyan-400 bg-cyan-950/30 scale-[1.01]'
+                    : 'border-slate-700/80 hover:border-cyan-500/50 hover:bg-slate-800/40 bg-slate-950/40'
+                }`}
+              >
+                {imagePreview ? (
+                  <div className="space-y-3 w-full">
+                    <div className="relative max-h-60 w-full rounded-xl overflow-hidden border border-slate-700 bg-black flex items-center justify-center">
+                      <img
+                        src={imagePreview}
+                        alt="Uploaded multimodal analysis target"
+                        className="max-h-60 max-w-full object-contain"
+                      />
+                    </div>
+                    <p className="text-xs text-cyan-400 font-mono">
+                      Click, drop, paste (Ctrl+V), or use Take Photo to replace
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3 py-3">
+                    <div className="w-14 h-14 rounded-2xl bg-cyan-950/60 border border-cyan-800/50 flex items-center justify-center mx-auto text-cyan-400">
+                      <UploadCloud className="w-7 h-7" />
+                    </div>
+                    <div>
+                      <span className="text-sm font-semibold text-slate-200 block">
+                        Drop any image, screenshot, diagram, or photo
+                      </span>
+                      <span className="text-xs text-slate-400 mt-1 block">
+                        Or tap Take Photo above to scan live with your camera
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Client-side Computer Vision Telemetry Strip */}
             {telemetry && (
